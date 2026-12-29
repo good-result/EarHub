@@ -14,6 +14,8 @@ ROSE CERAMICS-X 走物奇 7033 私有通道，暂不在此版本支持。
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import os
 import queue
 import sys
 import threading
@@ -25,9 +27,35 @@ from typing import Callable, Optional
 import customtkinter as ctk
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
+from PIL import Image
+
+
+def resource_path(name: str) -> str:
+    """打包后资源在 _MEIPASS，源码运行则在脚本目录。"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
 
 APP_NAME = "耳机中转站"
 VERSION = "v1.0 (PC)"
+
+# 思源黑体（Noto Sans CJK SC），SIL OFL 1.1 开源授权，可商用、可嵌入、可再分发。
+FONT_FAMILY = "Noto Sans CJK SC"
+FONT_FILES = ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf")
+
+
+def load_fonts():
+    """运行时把打包内置的思源黑体加载进系统字体表（进程级，不改用户系统）。"""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        gdi32 = ctypes.WinDLL("gdi32")
+        gdi32.AddFontResourceW.restype = ctypes.c_int
+        for name in FONT_FILES:
+            path = resource_path(os.path.join("fonts", name))
+            if os.path.exists(path):
+                gdi32.AddFontResourceW(path)
+    except Exception:
+        pass
 
 # ---------- 协议常量 ----------
 SERVICE_FE = "000000fe-0000-1000-8000-00805f9b34fb"
@@ -45,6 +73,7 @@ ANC_WIRE_TWS = [1, 2, 3, 4]
 ANC_WIRE_CERAMICS = [1, 4, 2, 3]
 
 EQ_NAMES_TWS = ["清爽通透", "均衡自然", "增强低频", "澎湃低频"]
+EQ_DISP_TWS = ["清爽\n通透", "均衡\n自然", "增强\n低频", "澎湃\n低频"]
 EQ_WIRE_TWS = [3, 0, 1, 2]
 EQ_NAMES_OVER = ["POP", "HIFI", "ROCK"]
 EQ_WIRE_OVER = [1, 0, 2]
@@ -367,18 +396,58 @@ class Controller:
 
 
 # ---------- 界面 ----------
+class SegmentBar(ctk.CTkFrame):
+    """一行 N 格分段条（与手机版一致）：选中块贴满轨道内高、大圆角、细白描边。"""
+
+    def __init__(self, parent, names: list[str], on_click: Callable[[int], None], height: int = 40):
+        super().__init__(parent, fg_color="#E7EAF0", corner_radius=14)
+        self.on_click = on_click
+        self.count = len(names)
+        self.buttons: list[ctk.CTkButton] = []
+        self.selected = -1
+        self.grid_rowconfigure(0, weight=1)
+        for i, name in enumerate(names):
+            btn = ctk.CTkButton(self, text=name, fg_color="#E7EAF0",
+                                hover_color="#E3E6EC", text_color="#828892",
+                                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                                corner_radius=11, height=height - 4,
+                                border_width=0,
+                                command=lambda idx=i: self.select(idx))
+            btn.grid(row=0, column=i, sticky="nsew", padx=2, pady=2)
+            self.grid_columnconfigure(i, weight=1, uniform="seg")
+            self.buttons.append(btn)
+
+    def select(self, idx: int, silent: bool = False):
+        if idx < 0 or idx >= self.count:
+            return
+        self.selected = idx
+        for i, btn in enumerate(self.buttons):
+            if i == idx:
+                btn.configure(fg_color="#FFFFFF", hover_color="#FFFFFF",
+                              text_color="#14161A", border_width=1,
+                              border_color="#DCE1E8")
+            else:
+                btn.configure(fg_color="#E7EAF0", hover_color="#E3E6EC",
+                              text_color="#828892", border_width=0)
+        if not silent:
+            self.on_click(idx)
+
+
 class App(ctk.CTk):
     def __init__(self):
+        load_fonts()
         super().__init__()
         ctk.set_appearance_mode("light")
-        self.title(f"{APP_NAME} {VERSION}")
-        self.geometry("460x860")
-        self.minsize(430, 700)
-        self.configure(fg_color="#F0F2F5")
+        self.title(APP_NAME)
+        self.geometry("400x840")
+        screen_h = self.winfo_screenheight()
+        if screen_h and screen_h < 900:
+            self.geometry(f"400x{screen_h - 70}")
+        self.minsize(360, 640)
+        self.configure(fg_color="#EDF0F4")
 
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.devices: list[tuple[str, str]] = []
-        self.device_map: dict[str, str] = {}
         self.pending_state: queue.Queue[DeviceState] = queue.Queue()
         self.conn_queue: queue.Queue[bool] = queue.Queue()
         self.devices_queue: queue.Queue[list] = queue.Queue()
@@ -390,186 +459,340 @@ class App(ctk.CTk):
             on_devices=self.devices_queue.put,
         )
 
-        self.anc_buttons: list[ctk.CTkButton] = []
-        self.eq_buttons: list[ctk.CTkButton] = []
-        self.codec_buttons: list[ctk.CTkButton] = []
+        self.conn_addr: Optional[str] = None
+        self.conn_ok = False
+        self.hero_cache: dict = {}
+        self.dev_cards: dict[str, ctk.CTkLabel] = {}
+        self.anc_bar: Optional[SegmentBar] = None
+        self.eq_bar: Optional[SegmentBar] = None
+        self.codec_btns: list[ctk.CTkButton] = []
+        self.current_device: Optional[tuple[str, str]] = None
+
         self._build()
         self.after(120, self._pump)
 
-    # ---- 布局 ----
+    # ---- 背景与卡片 ----
+    def _paint_bg(self, _event=None):
+        canvas = self.bg
+        canvas.delete("all")
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 2 or h < 2:
+            return
+        top, bottom = (0xF5, 0xF7, 0xFA), (0xDE, 0xE3, 0xEB)
+        steps = 60
+        for i in range(steps):
+            t = i / (steps - 1)
+            r = int(top[0] + (bottom[0] - top[0]) * t)
+            g = int(top[1] + (bottom[1] - top[1]) * t)
+            b = int(top[2] + (bottom[2] - top[2]) * t)
+            color = f"#{r:02x}{g:02x}{b:02x}"
+            y0 = h * i // steps
+            y1 = h * (i + 1) // steps + 1
+            canvas.create_rectangle(0, y0, w, y1, fill=color, outline=color)
+
     def _card(self, parent) -> ctk.CTkFrame:
-        return ctk.CTkFrame(parent, fg_color="#FFFFFF", corner_radius=20,
+        return ctk.CTkFrame(parent, fg_color="#FFFFFF", corner_radius=22,
                             border_width=0)
 
     def _title(self, parent, text: str) -> ctk.CTkLabel:
-        return ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=14, weight="bold"),
+        return ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
                             text_color="#14161A", anchor="w")
 
+    # ---- 布局 ----
     def _build(self):
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=22, pady=(18, 8))
-        ctk.CTkLabel(header, text="我的设备", font=ctk.CTkFont(size=26, weight="bold"),
+        # 渐变背景（与手机版一致：#F5F7FA → #DEE3EB）
+        self.bg = tk.Canvas(self, highlightthickness=0, bd=0)
+        self.bg.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bg.bind("<Configure>", self._paint_bg)
+
+        self.home = self._scroll_page()
+        self.ctrl_page = self._scroll_page()
+        self.settings = self._scroll_page()
+        self._build_home()
+        self._build_ctrl()
+        self._build_settings()
+        self._show("home")
+
+    def _scroll_page(self) -> ctk.CTkScrollableFrame:
+        return ctk.CTkScrollableFrame(self, fg_color="transparent", corner_radius=0,
+                                      scrollbar_button_color="#C6CCD6",
+                                      scrollbar_button_hover_color="#B3BAC6")
+
+    def _page_bar(self, parent, back_command=None) -> ctk.CTkFrame:
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
+        bar.pack(fill="x", padx=10, pady=(14, 8))
+        if back_command is not None:
+            btn = ctk.CTkButton(bar, text="←", width=38, height=38, corner_radius=19,
+                                fg_color="#FFFFFF", hover_color="#EFF1F5",
+                                text_color="#3A3F46",
+                                font=ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold"),
+                                command=back_command)
+            btn.pack(side="left")
+        return bar
+
+    def _show(self, page: str):
+        for f in (self.home, self.ctrl_page, self.settings):
+            f.pack_forget()
+        {"home": self.home, "ctrl": self.ctrl_page, "settings": self.settings}[page].pack(
+            fill="both", expand=True)
+
+    def _build_home(self):
+        p = self.home
+        header = ctk.CTkFrame(p, fg_color="transparent")
+        header.pack(fill="x", padx=16, pady=(18, 8))
+        ctk.CTkLabel(header, text="我的设备", font=ctk.CTkFont(family=FONT_FAMILY, size=24, weight="bold"),
                      text_color="#14161A").pack(side="left")
-        self.status_chip = ctk.CTkLabel(header, text="未连接", font=ctk.CTkFont(size=12),
-                                        text_color="#7C8189", fg_color="#EDEFF2",
-                                        corner_radius=11, padx=10, pady=3)
-        self.status_chip.pack(side="right")
+        ctk.CTkButton(header, text="⚙", width=38, height=38, corner_radius=19,
+                      fg_color="#FFFFFF", hover_color="#EFF1F5",
+                      text_color="#3A3F46", font=ctk.CTkFont(family=FONT_FAMILY, size=20),
+                      command=lambda: self._show("settings")).pack(side="right")
+        ctk.CTkLabel(p, text="已保存的耳机", font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+                     text_color="#8A9099").pack(anchor="w", padx=20, pady=(6, 8))
+        self.dev_list = ctk.CTkFrame(p, fg_color="transparent")
+        self.dev_list.pack(fill="x", padx=16)
+        self.add_btn = ctk.CTkButton(p, text="添加设备", height=46, corner_radius=23,
+                                     fg_color="#14161A", hover_color="#2A2F37",
+                                     text_color="#FFFFFF",
+                                     font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+                                     command=self._scan)
+        self.add_btn.pack(side="bottom", fill="x", padx=16, pady=(8, 16))
+        self._apply_devices()
 
-        body = ctk.CTkScrollableFrame(self, fg_color="transparent", corner_radius=0)
-        body.pack(fill="both", expand=True, padx=16, pady=(0, 12))
-        self.body = body
+    def _build_ctrl(self):
+        p = self.ctrl_page
+        bar = self._page_bar(p, back_command=lambda: self._show("home"))
+        self.ctrl_name = ctk.CTkLabel(bar, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+                                      text_color="#14161A")
+        self.ctrl_name.pack(side="left", padx=(10, 0))
+        self.ctrl_chip = ctk.CTkLabel(bar, text="未连接", font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                                      text_color="#7C8189", fg_color="#EDEFF2",
+                                      corner_radius=11, padx=12, pady=4)
+        self.ctrl_chip.pack(side="right", pady=2)
 
-        # 设备
-        card = self._card(body)
-        card.pack(fill="x", pady=6)
-        inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="x", padx=18, pady=14)
-        self._title(inner, "设备").pack(anchor="w")
-        self.device_menu = ctk.CTkOptionMenu(inner, values=["点“扫描”找设备"],
-                                            fg_color="#EDF0F4", button_color="#DDE2EA",
-                                            text_color="#14161A", dropdown_text_color="#14161A",
-                                            font=ctk.CTkFont(size=13), height=36,
-                                            command=self._pick)
-        self.device_menu.pack(fill="x", pady=(10, 8))
-        row = ctk.CTkFrame(inner, fg_color="transparent")
-        row.pack(fill="x")
-        ctk.CTkButton(row, text="扫描", height=36, corner_radius=12,
-                      fg_color="#E7EBF1", text_color="#14161A", hover_color="#DCE2EA",
-                      font=ctk.CTkFont(size=13, weight="bold"),
-                      command=lambda: self.ctrl.scan()).pack(side="left", expand=True, fill="x", padx=(0, 5))
-        self.connect_btn = ctk.CTkButton(row, text="连接", height=36, corner_radius=12,
-                                         fg_color="#14161A", text_color="#FFFFFF",
-                                         hover_color="#2A2F37",
-                                         font=ctk.CTkFont(size=13, weight="bold"),
-                                         command=self._connect)
-        self.connect_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
+        # 头图（居中，无阴影）
+        self.hero_label = ctk.CTkLabel(p, text="")
+        self.hero_label.pack(anchor="center", pady=(10, 4))
 
         # 电量
-        card = self._card(body)
-        card.pack(fill="x", pady=6)
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=8)
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="x", padx=18, pady=14)
-        self._title(inner, "电量").pack(anchor="w")
         bat = ctk.CTkFrame(inner, fg_color="transparent")
-        bat.pack(fill="x", pady=(10, 0))
-        self.bat_labels = []
-        for i, name in enumerate(["左耳", "右耳", "充电仓"]):
+        bat.pack(fill="x")
+        self.bat_labels: list[ctk.CTkLabel] = []
+        for name in ["左耳L", "右耳R", "充电仓"]:
             col = ctk.CTkFrame(bat, fg_color="transparent")
             col.pack(side="left", expand=True, fill="x")
-            ctk.CTkLabel(col, text=name, font=ctk.CTkFont(size=12), text_color="#8A9099").pack(anchor="w")
-            value = ctk.CTkLabel(col, text="—", font=ctk.CTkFont(size=24, weight="bold"),
+            ctk.CTkLabel(col, text=name, font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                         text_color="#8A9099").pack(anchor="w")
+            value = ctk.CTkLabel(col, text="—", font=ctk.CTkFont(family=FONT_FAMILY, size=26, weight="bold"),
                                  text_color="#14161A")
-            value.pack(anchor="w")
+            value.pack(anchor="w", pady=(2, 0))
             self.bat_labels.append(value)
 
-        # 降噪
-        self.anc_card = self._card(body)
-        self.anc_card.pack(fill="x", pady=6)
-        inner = ctk.CTkFrame(self.anc_card, fg_color="transparent")
-        inner.pack(fill="x", padx=18, pady=14)
-        self._title(inner, "噪声控制").pack(anchor="w")
-        self.anc_row = ctk.CTkFrame(inner, fg_color="#EDF0F4", corner_radius=14)
-        self.anc_row.pack(fill="x", pady=(10, 0))
+        # 连接 / 断开
+        self.conn_btn = ctk.CTkButton(p, text="连接", height=40, width=200, corner_radius=20,
+                                      fg_color="#FFFFFF", hover_color="#F2F4F8",
+                                      text_color="#14161A", border_width=1,
+                                      border_color="#DCE1E8",
+                                      font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                                      command=self._toggle_cur)
+        self.conn_btn.pack(anchor="center", pady=(2, 6))
 
-        # 音效
-        card = self._card(body)
-        card.pack(fill="x", pady=6)
+        # 噪声控制
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=8)
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="x", padx=18, pady=14)
-        self._title(inner, "音效").pack(anchor="w")
-        self.eq_row = ctk.CTkFrame(inner, fg_color="#EDF0F4", corner_radius=14)
-        self.eq_row.pack(fill="x", pady=(10, 0))
+        self._title(inner, "噪声控制").pack(anchor="w")
+        self.anc_host = inner
+        self.anc_bar = SegmentBar(inner, MODE_NAMES_TWS, self._on_anc)
+        self.anc_bar.pack(fill="x", pady=(12, 2))
 
-        # 编码
-        card = self._card(body)
-        card.pack(fill="x", pady=6)
+        # 音效调节
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=8)
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=18, pady=14)
+        self._title(inner, "音效调节").pack(anchor="w")
+        self.eq_host = inner
+        self.eq_bar = SegmentBar(inner, EQ_DISP_TWS, self._on_eq, height=52)
+        self.eq_bar.pack(fill="x", pady=(12, 2))
+
+        # 高品质音频（窄按钮）
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=8)
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="x", padx=18, pady=14)
         self._title(inner, "高品质音频").pack(anchor="w")
-        self.codec_row = ctk.CTkFrame(inner, fg_color="#EDF0F4", corner_radius=14)
-        self.codec_row.pack(fill="x", pady=(10, 0))
+        codec_row = ctk.CTkFrame(inner, fg_color="transparent")
+        codec_row.pack(fill="x", pady=(12, 0))
+        for i, name in enumerate(CODEC_NAMES):
+            btn = ctk.CTkButton(codec_row, text=name, width=70, height=32, corner_radius=16,
+                                fg_color="#EDF0F4", hover_color="#E6EAF0",
+                                text_color="#5A6068",
+                                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                                command=lambda idx=i: self._on_codec(idx))
+            btn.pack(side="left", padx=(0, 10))
+            self.codec_btns.append(btn)
+        self.codec_now = ctk.CTkLabel(inner, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                                      text_color="#9AA0A8", anchor="w")
+        self.codec_now.pack(anchor="w", pady=(10, 0))
 
-        # 信息 + 日志
-        card = self._card(body)
-        card.pack(fill="x", pady=6)
+        # 诊断日志
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=(8, 14))
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="x", padx=18, pady=14)
-        self._title(inner, "设备信息").pack(anchor="w")
-        self.info_label = ctk.CTkLabel(inner, text="未连接", font=ctk.CTkFont(size=12),
-                                       text_color="#8A9099", anchor="w", justify="left")
-        self.info_label.pack(anchor="w", pady=(8, 0))
-        self.log_label = ctk.CTkLabel(inner, text="", font=ctk.CTkFont(size=10, family="Consolas"
-                                                                     if sys.platform.startswith("win") else "monospace"),
-                                      text_color="#9AA0A8", anchor="w", justify="left", wraplength=380)
-        self.log_label.pack(anchor="w", pady=(10, 0))
+        self._title(inner, "诊断日志").pack(anchor="w")
+        self.log_label = ctk.CTkLabel(inner, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=10),
+                                      text_color="#9AA0A8", anchor="w", justify="left",
+                                      wraplength=320)
+        self.log_label.pack(anchor="w", pady=(8, 0))
 
-    # ---- 分段控件 ----
-    def _fill_row(self, row, names, on_click) -> list[ctk.CTkButton]:
-        for child in row.winfo_children():
-            child.destroy()
-        buttons = []
-        for i, name in enumerate(names):
-            btn = ctk.CTkButton(row, text=name, height=34, corner_radius=11,
-                                fg_color="#EDF0F4", text_color="#5A5F67",
-                                hover_color="#E3E7EC",
-                                font=ctk.CTkFont(size=12, weight="bold"),
-                                command=lambda idx=i: on_click(idx))
-            btn.pack(side="left", expand=True, fill="x", padx=3, pady=3)
-            buttons.append(btn)
-        return buttons
+    def _build_settings(self):
+        p = self.settings
+        bar = self._page_bar(p, back_command=lambda: self._show("home"))
+        ctk.CTkLabel(bar, text="设置", font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+                     text_color="#14161A").pack(side="left", padx=(10, 0))
+        card = self._card(p)
+        card.pack(fill="x", padx=16, pady=8)
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=18, pady=14)
+        self._title(inner, "诊断日志").pack(anchor="w")
+        self.settings_log = ctk.CTkLabel(inner, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=10),
+                                         text_color="#9AA0A8", anchor="w", justify="left",
+                                         wraplength=320)
+        self.settings_log.pack(anchor="w", pady=(8, 0))
 
-    def _paint(self, buttons, selected: int):
-        for i, btn in enumerate(buttons):
-            if i == selected:
-                btn.configure(fg_color="#14161A", text_color="#FFFFFF")
+    # ---- 设备卡 ----
+    def _hero_key(self, name: str) -> str:
+        n = name.lower()
+        if "cambrian" in n:
+            return "cambrian"
+        if "ceramics" in n or "ceramic-x" in n:
+            return "ceramics"
+        return "case"
+
+    def _hero_image(self, key: str, height: int):
+        cache_key = (key, height)
+        if cache_key not in self.hero_cache:
+            path = resource_path(f"hero_{key}.png")
+            if not os.path.exists(path):
+                return None
+            pil = Image.open(path)
+            width = max(1, int(pil.width * height / pil.height))
+            self.hero_cache[cache_key] = ctk.CTkImage(light_image=pil, size=(width, height))
+        return self.hero_cache[cache_key]
+
+    def _device_card(self, name: str, addr: str):
+        key = self._hero_key(name)
+        card = self._card(self.dev_list)
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=18, pady=14)
+        clickable = [card, inner]
+        top = ctk.CTkFrame(inner, fg_color="transparent")
+        top.pack(fill="x")
+        nlab = ctk.CTkLabel(top, text=name, font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
+                            text_color="#14161A")
+        nlab.pack(side="left")
+        chip = ctk.CTkLabel(top, text="点击连接", font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                            text_color="#7C8189", fg_color="#EDEFF2",
+                            corner_radius=11, padx=12, pady=3)
+        chip.pack(side="right")
+        hero = self._hero_image(key, 118)
+        if hero is not None:
+            hlab = ctk.CTkLabel(inner, image=hero, text="")
+            hlab.pack(anchor="center", pady=(8, 0))
+            clickable.append(hlab)
+        clickable += [nlab, chip]
+        for w in clickable:
+            w.bind("<Button-1>", lambda _e, a=addr, n=name: self._open_device(a, n))
+            try:
+                w.configure(cursor="hand2")
+            except Exception:
+                pass
+        return card, chip
+
+    def _apply_devices(self):
+        for w in self.dev_list.winfo_children():
+            w.destroy()
+        self.dev_cards = {}
+        self.add_btn.configure(text="添加设备", state="normal")
+        if not self.devices:
+            empty = ctk.CTkFrame(self.dev_list, fg_color="transparent")
+            empty.pack(fill="x", pady=(20, 6))
+            ctk.CTkLabel(empty, text="还没有设备", font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+                         text_color="#9AA0A8").pack()
+            ctk.CTkLabel(empty, text="点下方「添加设备」找耳机", font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                         text_color="#B4BAC3").pack(pady=(4, 0))
+            return
+        for name, addr in self.devices:
+            card, chip = self._device_card(name, addr)
+            card.pack(fill="x", pady=4)
+            self.dev_cards[addr] = chip
+        self._refresh_cards()
+
+    def _refresh_cards(self):
+        for addr, chip in self.dev_cards.items():
+            if self.conn_ok and self.conn_addr == addr:
+                chip.configure(text="已连接", text_color="#2E8B57", fg_color="#E6F4EC")
+            elif self.conn_addr == addr:
+                chip.configure(text="连接中…", text_color="#7C8189", fg_color="#EDEFF2")
             else:
-                btn.configure(fg_color="#EDF0F4", text_color="#5A5F67")
+                chip.configure(text="点击连接", text_color="#7C8189", fg_color="#EDEFF2")
 
-    def _rebuild_tracks(self, st: DeviceState):
-        anc_names = MODE_NAMES_OVER if st.over_ear else MODE_NAMES_TWS
-        eq_names = EQ_NAMES_OVER if st.over_ear else EQ_NAMES_TWS
-        if len(self.anc_buttons) != len(anc_names):
-            self.anc_buttons = self._fill_row(self.anc_row, anc_names, self._on_anc)
-        if len(self.eq_buttons) != len(eq_names):
-            self.eq_buttons = self._fill_row(self.eq_row, eq_names, self._on_eq)
-        if not self.codec_buttons:
-            self.codec_buttons = self._fill_row(self.codec_row, CODEC_NAMES, self._on_codec)
+    def _open_device(self, addr: str, name: str):
+        self.current_device = (addr, name)
+        self.ctrl_name.configure(text=name)
+        self._show("ctrl")
+        if self.conn_ok and self.conn_addr == addr:
+            return
+        self.conn_addr = addr
+        self.conn_ok = False
+        self._refresh_cards()
+        self.ctrl.connect(addr, name)
+
+    def _toggle_cur(self):
+        if not self.current_device:
+            return
+        addr, name = self.current_device
+        if self.conn_ok and self.conn_addr == addr:
+            self.ctrl.disconnect()
+            return
+        self.conn_addr = addr
+        self.conn_ok = False
+        self._refresh_cards()
+        self.ctrl.connect(addr, name)
 
     # ---- 交互 ----
-    def _apply_devices(self):
-        if not self.devices:
-            self.device_menu.configure(values=["没有找到设备"])
-            self.device_menu.set("没有找到设备")
-            return
-        values = list(self.device_map.keys())
-        self.device_menu.configure(values=values)
-        self.device_menu.set(values[0])
-
-    def _pick(self, value: str):
-        pass
-
-    def _current_address(self) -> Optional[str]:
-        return self.device_map.get(self.device_menu.get())
-
-    def _connect(self):
-        address = self._current_address()
-        if not address:
-            self._log("先扫描并选中一台设备")
-            return
-        name = self.device_menu.get().rsplit("  (", 1)[0]
-        self.ctrl.connect(address, name)
+    def _scan(self):
+        self.add_btn.configure(text="扫描中…", state="disabled")
+        self.ctrl.scan()
 
     def _on_anc(self, index: int):
-        self._paint(self.anc_buttons, index)
         self.ctrl.set_anc(index)
 
     def _on_eq(self, index: int):
-        self._paint(self.eq_buttons, index)
         self.ctrl.set_eq(index)
 
     def _on_codec(self, index: int):
-        self._paint(self.codec_buttons, index)
         self.ctrl.set_codec(index)
+
+    def _rebuild_tracks(self, st: DeviceState):
+        anc_names = MODE_NAMES_OVER if st.over_ear else MODE_NAMES_TWS
+        eq_names = EQ_NAMES_OVER if st.over_ear else EQ_DISP_TWS
+        if self.anc_bar is None or self.anc_bar.count != len(anc_names):
+            if self.anc_bar is not None:
+                self.anc_bar.destroy()
+            self.anc_bar = SegmentBar(self.anc_host, anc_names, self._on_anc)
+            self.anc_bar.pack(fill="x", pady=(12, 2))
+        if self.eq_bar is None or self.eq_bar.count != len(eq_names):
+            if self.eq_bar is not None:
+                self.eq_bar.destroy()
+            self.eq_bar = SegmentBar(self.eq_host, eq_names, self._on_eq, height=52)
+            self.eq_bar.pack(fill="x", pady=(12, 2))
 
     # ---- 刷新 ----
     def _pump(self):
@@ -595,46 +818,56 @@ class App(ctk.CTk):
             while True:
                 items = self.devices_queue.get_nowait()
                 self.devices = items
-                self.device_map = {f"{n}  ({a})": a for n, a in items}
                 self._apply_devices()
         except queue.Empty:
             pass
         self.after(120, self._pump)
 
     def _apply_conn(self, connected: bool):
+        self.conn_ok = connected
         if connected:
-            self.status_chip.configure(text="已连接", text_color="#2E8B57", fg_color="#E6F4EC")
-            self.connect_btn.configure(text="断开", command=self._disconnect)
+            self.ctrl_chip.configure(text="已连接", text_color="#2E8B57", fg_color="#E6F4EC")
+            self.conn_btn.configure(text="断开当前耳机")
         else:
-            self.status_chip.configure(text="未连接", text_color="#7C8189", fg_color="#EDEFF2")
-            self.connect_btn.configure(text="连接", command=self._connect)
-
-    def _disconnect(self):
-        self.ctrl.disconnect()
+            self.ctrl_chip.configure(text="未连接", text_color="#7C8189", fg_color="#EDEFF2")
+            self.conn_btn.configure(text="连接")
+        self._refresh_cards()
 
     def _apply_state(self, st: DeviceState):
         self._rebuild_tracks(st)
+        # 控制页头图
+        key = self._hero_key(st.name)
+        hero = self._hero_image(key, 240)
+        if hero is not None:
+            self.hero_label.configure(image=hero, text="")
+        else:
+            self.hero_label.configure(image=None, text="")
         for i, value in enumerate([st.bat_left, st.bat_right,
                                    -1 if st.over_ear else st.bat_case]):
             self.bat_labels[i].configure(text="—" if value < 0 else f"{value}%")
         if st.over_ear:
             self.bat_labels[2].configure(text="—")
-        if st.anc_idx >= 0:
-            self._paint(self.anc_buttons, st.anc_idx)
-        if st.eq_idx >= 0:
-            self._paint(self.eq_buttons, st.eq_idx)
+        if st.anc_idx >= 0 and self.anc_bar is not None:
+            self.anc_bar.select(st.anc_idx, silent=True)
+        if st.eq_idx >= 0 and self.eq_bar is not None:
+            self.eq_bar.select(st.eq_idx, silent=True)
         if st.codec_wire >= 0:
-            self._paint(self.codec_buttons, st.codec_wire)
-        info = f"{st.name}\n{st.address}"
-        if st.firmware:
-            info += f"\n固件 {st.firmware}"
-        self.info_label.configure(text=info)
+            for i, btn in enumerate(self.codec_btns):
+                if i == st.codec_wire:
+                    btn.configure(fg_color="#FFFFFF", hover_color="#FFFFFF",
+                                  text_color="#14161A", border_width=1,
+                                  border_color="#DCE1E8")
+                else:
+                    btn.configure(fg_color="#EDF0F4", hover_color="#E6EAF0",
+                                  text_color="#5A6068", border_width=0)
+            self.codec_now.configure(text=f"当前：{CODEC_NAMES[st.codec_wire]}（耳机回包）")
 
     def _log(self, msg: str):
         stamp = time.strftime("%H:%M:%S")
-        lines = self.log_label.cget("text").splitlines()
-        lines.append(f"{stamp} {msg}")
-        self.log_label.configure(text="\n".join(lines[-8:]))
+        for label in (self.log_label, self.settings_log):
+            lines = label.cget("text").splitlines()
+            lines.append(f"{stamp} {msg}")
+            label.configure(text="\n".join(lines[-8:]))
 
 
 def main():
