@@ -215,7 +215,7 @@ class Controller:
         self._submit(self._connect(address, name, timeout))
 
     async def _connect(self, address: str, name: str, timeout: float):
-        await self.disconnect()
+        await self.disconnect_async()
         self.state = DeviceState(name=name, address=address,
                                  over_ear=is_over_ear(name))
         self.buf.clear()
@@ -381,12 +381,13 @@ class App(ctk.CTk):
         self.device_map: dict[str, str] = {}
         self.pending_state: queue.Queue[DeviceState] = queue.Queue()
         self.conn_queue: queue.Queue[bool] = queue.Queue()
+        self.devices_queue: queue.Queue[list] = queue.Queue()
 
         self.ctrl = Controller(
             on_state=self.pending_state.put,
             on_log=self.log_queue.put,
             on_conn=self.conn_queue.put,
-            on_devices=self._on_devices,
+            on_devices=self.devices_queue.put,
         )
 
         self.anc_buttons: list[ctk.CTkButton] = []
@@ -535,11 +536,6 @@ class App(ctk.CTk):
             self.codec_buttons = self._fill_row(self.codec_row, CODEC_NAMES, self._on_codec)
 
     # ---- 交互 ----
-    def _on_devices(self, items: list[tuple[str, str]]):
-        self.devices = items
-        self.device_map = {f"{n}  ({a})": a for n, a in items}
-        self.after(0, self._apply_devices)
-
     def _apply_devices(self):
         if not self.devices:
             self.device_menu.configure(values=["没有找到设备"])
@@ -593,6 +589,14 @@ class App(ctk.CTk):
             while True:
                 st = self.pending_state.get_nowait()
                 self._apply_state(st)
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                items = self.devices_queue.get_nowait()
+                self.devices = items
+                self.device_map = {f"{n}  ({a})": a for n, a in items}
+                self._apply_devices()
         except queue.Empty:
             pass
         self.after(120, self._pump)
