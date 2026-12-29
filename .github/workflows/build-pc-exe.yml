@@ -1,0 +1,36 @@
+name: build-pc-exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["pc-v*"]
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r pc/requirements.txt pyinstaller pillow
+
+      - name: Make icon
+        run: |
+          python -c "from PIL import Image; Image.open('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png').save('pc/app.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Build exe
+        run: |
+          cd pc
+          pyinstaller --noconfirm --onefile --windowed --name EarHubPC --icon app.ico --collect-all customtkinter earhub_pc.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EarHubPC-windows
+          path: pc/dist/EarHubPC.exe
+          if-no-files-found: error

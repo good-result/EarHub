@@ -18,3 +18,5 @@ keystore.properties
 _jl_repo/
 *.apk
 _vendor/
+__pycache__/
+*.pyc
