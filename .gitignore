@@ -1,0 +1,20 @@
+# 构建产物与本机配置
+_build/
+build/
+.gradle/
+local.properties
+*.iml
+.idea/
+caches/
+
+# 签名密钥：绝不入库
+earshub-release.jks
+keystore.properties
+*.jks
+*.keystore
+
+# 临时与备份
+备份/
+_jl_repo/
+*.apk
+_vendor/
