@@ -21,7 +21,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.media.AudioManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.Typeface;
@@ -41,7 +44,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -85,6 +92,12 @@ public class MainActivity extends Activity {
     private static final String KEY_CARD_MAT = "look_card_mat";
     private static final String KEY_CARD_RADIUS = "look_card_radius";
     private static final String KEY_CARD_GAP = "look_card_gap";
+    private static final String KEY_LID_POPUP = "lid_popup";
+    /** 弹窗时机：0 = 开盖就弹，1 = 把耳机拿出来才弹 */
+    private static final String KEY_LID_MODE = "lid_popup_mode";
+    private static final String[] LID_MODE_NAMES = {"开盖就弹", "取出再弹"};
+    private static final String KEY_LID_BG = "lid_bg_path";
+    private static final int REQ_LID_BG = 4101;
     private static final String[] LOOK_MAT_NAMES = {"白瓷", "磨砂", "雾灰", "微光"};
     private static final String[] LOOK_RADIUS_NAMES = {"小", "标准", "大"};
     private static final String[] LOOK_GAP_NAMES = {"紧凑", "标准", "宽松"};
@@ -92,7 +105,7 @@ public class MainActivity extends Activity {
     private static final String[] PROMPT_NAMES = {"关", "1", "2", "3", "4", "5"};
     private static final String[] FIND_NAMES = {"左耳", "右耳", "双耳", "停止"};
 
-    // 从 ZirconPods/协议与官方 libapp.so 恢复的 getInfo 查询（连接后主动问设备全部状态）
+    // 按协议记录与官方固件行为恢复的 getInfo 查询（连接后主动问设备全部状态）
     // 实机核对后的 wire 档位：正常/清爽=3、均衡自然=0、增强低频=1、澎湃低频=2
     private static final int[] EQ_WIRE = {3, 0, 1, 2};
     /** 寒武纪官方页顺序：降噪 / 风噪 / 普通 / 通透（TWS 是 降噪 / 正常 / 通透 / 风噪） */
@@ -103,7 +116,7 @@ public class MainActivity extends Activity {
     /** 寒武纪音效预设只有三档，wire 与官方一致：HIFI=0 / POP=1 / ROCK=2 */
     private static final String[] EQ_OVER = {"POP", "HIFI", "ROCK"};
     private static final int[] EQ_WIRE_OVER = {1, 0, 2};
-    /** 触摸手势动作 0..8，顺序来自 RoseLink setTouchKey（ZirconPods protocol.rs） */
+    /** 触摸手势动作 0..8，顺序按 RoseLink setTouchKey 的协议记录 */
     private static final String[] ACTION_NAMES = {
             "无作用", "播放 / 暂停", "上一曲", "下一曲", "增大音量",
             "降低音量", "游戏模式", "语音助手", "切换降噪"};
@@ -137,6 +150,7 @@ public class MainActivity extends Activity {
     private final TextView[] batteryText = new TextView[3];
     private final LinearLayout[] batteryItems = new LinearLayout[3];
     private final TextView[] batteryLabels = new TextView[3];
+    private final BatteryBar[] batteryBars = new BatteryBar[3];
     /** 当前连接的是头戴（弱水时砂寒武纪）：降噪顺序、音效预设、电量列都不同 */
     private boolean overEar;
     /** CERAMICS-X：TWS，但降噪格位顺序与音效档数跟 StarJoy 不同 */
@@ -188,6 +202,18 @@ public class MainActivity extends Activity {
         }
     };
     private boolean linkWatching;
+    /** 连上后迟迟不就绪的兜底：18 秒还停在“连接中”就重连一次，避免界面一直空等 */
+    private final Runnable connectWatch = new Runnable() {
+        @Override public void run() {
+            if (!gotConnected || ready || userDisconnect || target == null) return;
+            if (sppOnly && (sppConnected || sppConnecting)) return;
+            log("连上后 18 秒仍未就绪，重新发起连接");
+            connectTries = 0;
+            if (autoMode) doAutoConnect(); else doConnect();
+        }
+    };
+    /** 服务发现失败/发不出去时的重试次数 */
+    private int discoverAttempts;
     /** 这台耳机 BLE 连不上、只开放 SPP 时，控制与状态全部走 SPP */
     private boolean sppOnly;
     private BluetoothGatt gatt;
@@ -296,6 +322,15 @@ public class MainActivity extends Activity {
     private java.io.OutputStream sppOut;
     private final java.io.ByteArrayOutputStream sppBuf = new java.io.ByteArrayOutputStream();
     private final Object sppWriteLock = new Object();
+    /** SPP 写入走单线程后台队列，避免 write/flush 阻塞 UI 线程造成点击延迟 */
+    private final java.util.concurrent.ExecutorService sppWriter =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "spp-write");
+                t.setDaemon(true);
+                return t;
+            });
+    /** 复用中等粗细字体，避免每次刷新分段条都重建 Typeface */
+    private final Typeface mediumTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private volatile boolean sppConnected;
     private volatile boolean sppConnecting;
     private int sppSeq = 1;
@@ -344,6 +379,37 @@ public class MainActivity extends Activity {
 
     private volatile boolean ancReported;
     private volatile boolean codecReported;
+    /** 是否已收到过真实电量回包（0x0C），用于开盖弹窗只在首次读数时弹一次 */
+    private volatile boolean batteryReported;
+    /** 本轮开盖连接是否已弹过电量弹窗 */
+    private volatile boolean lidPopupShown;
+    /** 上一帧双耳是否都还在仓里，用来识别"刚取出"那一瞬间 */
+    private volatile boolean lastDockedBoth = true;
+    /** 静态持有，供开盖广播判断"App 进程还在不在"，只在 onCreate/onDestroy 里维护 */
+    static volatile MainActivity LIVE;
+    /** App 是否在前台：前台时用户正看着界面，桌面弹窗就不该再弹 */
+    static volatile boolean foreground;
+    /** 开盖后正在盯耳机有没有被拿出来 */
+    private volatile boolean takeOutWatching;
+    private long takeOutWatchEnd;
+    /** App 进程活着时动态监听蓝牙连接，做静态 receiver 的兜底，降低"开盖偶尔不弹"的概率 */
+    private BroadcastReceiver lidLiveReceiver;
+    /** 添加设备页：自动扫描只挑受支持型号 */
+    private LinearLayout scanContainer;
+    private boolean scanActive;
+    private final List<BluetoothDevice> scanFound = new ArrayList<>();
+    /** 点击扫描结果发起的配对，配对完成自动添加连接 */
+    private String pendingPair;
+    private BroadcastReceiver bondReceiver;
+    /** 最近一次主动切降噪的时刻（elapsedRealtime），用于短暂忽略过渡态回读 */
+    private long ancSwitchAt;
+    /** 开盖弹窗开关（个性化设置里可自行开启/关闭），默认关，开启时引导授权悬浮窗 */
+    private volatile boolean lidPopupOn = false;
+    /** 0 = 开盖就弹，1 = 取出再弹 */
+    private static volatile int lidMode = 0;
+    private TextView[] lidModeViews;
+    private ToggleView lidPopupToggle;
+    private TextView lidBgValue;
     /** 本轮探测代号：断开连接时自增，让还没跑完的旧一轮直接作废 */
     private int probeGen;
 
@@ -364,14 +430,29 @@ public class MainActivity extends Activity {
     private boolean userDisconnect;
     private boolean writeInFlight;
     private String lastBattery = "";
+    /** 最近一次读到的左右耳真实电量（不看入仓标志），开盖弹窗用它兜底显示数字 */
+    private int lastRealL = -1;
+    private int lastRealR = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LIVE = this;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         cardMat = prefs.getInt(KEY_CARD_MAT, 1);
         cardRadiusIdx = prefs.getInt(KEY_CARD_RADIUS, 1);
         cardGapIdx = prefs.getInt(KEY_CARD_GAP, 1);
+        lidPopupOn = prefs.getBoolean(KEY_LID_POPUP, false);
+        lidMode = prefs.getInt(KEY_LID_MODE, 0);
+        String realCsv = prefs.getString("batt_real", "");
+        String[] realParts = realCsv.split(",");
+        if (realParts.length >= 2) {
+            try {
+                lastRealL = Integer.parseInt(realParts[0]);
+                lastRealR = Integer.parseInt(realParts[1]);
+            } catch (Throwable ignored) {
+            }
+        }
         buildUi();
         String crash = App.readAndClearCrash((Application) getApplication());
         if (crash != null) {
@@ -387,6 +468,10 @@ public class MainActivity extends Activity {
         }
 
         log("耳机中转站 " + VERSION + " 启动");
+        watchLidLive();
+        watchBondState();
+        String lidTrace = LidDebug.drain(this);
+        if (!lidTrace.isEmpty()) log("上次开盖弹窗记录：\n" + lidTrace.trim());
         if (Guard.debugged()) log("注意：当前有调试器附着");
         boolean debuggable = (getApplicationInfo().flags
                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
@@ -429,12 +514,72 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        foreground = true;
+    }
+
+    @Override
+    protected void onPause() {
+        foreground = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         userDisconnect = true;
+        takeOutWatching = false;
+        foreground = false;
+        if (lidLiveReceiver != null) {
+            try {
+                unregisterReceiver(lidLiveReceiver);
+            } catch (Throwable ignored) {
+            }
+            lidLiveReceiver = null;
+        }
+        if (bondReceiver != null) {
+            try {
+                unregisterReceiver(bondReceiver);
+            } catch (Throwable ignored) {
+            }
+            bondReceiver = null;
+        }
+        stopDiscoveryScan();
+        if (LIVE == this) LIVE = null;
         closeGatt();
         closeSpp();
         super.onDestroy();
     }
+
+    /** 开盖连接就绪后由广播转发进来：用现有连接盯几秒，等耳机被拿出来再弹 */
+    boolean startTakeOutWatch(String address) {
+        if (!lidPopupOn || lidMode != 1 || target == null || address == null) return false;
+        if (!address.equalsIgnoreCase(target.getAddress())) return false;
+        if (!LidPopupOverlay.canShow(this)) return false;
+        lidPopupShown = false;
+        takeOutWatching = true;
+        takeOutWatchEnd = SystemClock.elapsedRealtime() + 20000;
+        ui.removeCallbacks(takeOutTick);
+        ui.postDelayed(takeOutTick, 500);
+        log("开始盯耳机取出（20 秒内）");
+        return true;
+    }
+
+    /** 取出监测：每 1.5 秒问一次电量，靠 0x0C 的在仓标志判断拿没拿出来 */
+    private final Runnable takeOutTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!takeOutWatching) return;
+            if (SystemClock.elapsedRealtime() > takeOutWatchEnd) {
+                takeOutWatching = false;
+                log("盯取出结束，耳机一直没拿出来");
+                return;
+            }
+            if (sppConnected && sppOut != null) sendSppFrame(BATTERY_QUERY, "检测取出");
+            else sendBleFrame(BATTERY_QUERY, "检测取出");
+            ui.postDelayed(this, 1500);
+        }
+    };
 
     private void requestBlePermissions() {
         if (Build.VERSION.SDK_INT < 23) return;
@@ -522,6 +667,9 @@ public class MainActivity extends Activity {
         selectedMode = 0;
         ancReported = false;
         codecReported = false;
+        batteryReported = false;
+        lidPopupShown = false;
+        lastDockedBoth = true;
         framesReceived = 0;
         notifyRetryCount = 0;
         notifyChar = null;
@@ -570,8 +718,167 @@ public class MainActivity extends Activity {
         if (devicePanel.getVisibility() != View.VISIBLE) {
             listBonded();
             devicePanel.setVisibility(View.VISIBLE);
+            startDiscoveryScan();
         } else {
+            stopDiscoveryScan();
             devicePanel.setVisibility(View.GONE);
+        }
+    }
+
+    /** 添加页自动扫描：只收带型号指纹的未配对设备，不符合型号的直接忽略 */
+    private void startDiscoveryScan() {
+        if (adapter == null) return;
+        try {
+            android.bluetooth.le.BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
+            if (scanner == null) {
+                log("当前系统不支持低功耗扫描");
+                return;
+            }
+            scanner.stopScan(scanCallback);
+            scanFound.clear();
+            scanActive = true;
+            refreshScanList();
+            scanner.startScan(scanCallback);
+            log("开始扫描受支持的耳机（15 秒）");
+            ui.removeCallbacks(scanStopTask);
+            ui.postDelayed(scanStopTask, 15000);
+        } catch (Throwable t) {
+            scanActive = false;
+            refreshScanList();
+            log("扫描启动失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    private final android.bluetooth.le.ScanCallback scanCallback = new android.bluetooth.le.ScanCallback() {
+        @Override
+        public void onScanResult(int callbackType, android.bluetooth.le.ScanResult result) {
+            try {
+                BluetoothDevice d = result == null ? null : result.getDevice();
+                if (d == null || d.getAddress() == null) return;
+                // 广播里的名字最可靠，device.getName() 还要去读远端，慢而且常拿不到
+                String name = nameOf(d);
+                try {
+                    if (result.getScanRecord() != null && result.getScanRecord().getDeviceName() != null) {
+                        name = result.getScanRecord().getDeviceName();
+                    }
+                } catch (Throwable ignored) {
+                }
+                // 不符合受支持型号的直接忽略，永远不会出现在添加列表里
+                if (!hasModelFingerprint(name)) return;
+                if (d.getBondState() == BluetoothDevice.BOND_BONDED) return;
+                ui.post(() -> {
+                    for (BluetoothDevice e : scanFound) {
+                        if (e.getAddress().equals(d.getAddress())) return;
+                    }
+                    scanFound.add(d);
+                    refreshScanList();
+                });
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private final Runnable scanStopTask = () -> {
+        scanActive = false;
+        try {
+            if (adapter != null && adapter.getBluetoothLeScanner() != null) {
+                adapter.getBluetoothLeScanner().stopScan(scanCallback);
+            }
+        } catch (Throwable ignored) {
+        }
+        refreshScanList();
+    };
+
+    private void stopDiscoveryScan() {
+        scanActive = false;
+        ui.removeCallbacks(scanStopTask);
+        try {
+            if (adapter != null && adapter.getBluetoothLeScanner() != null) {
+                adapter.getBluetoothLeScanner().stopScan(scanCallback);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void refreshScanList() {
+        if (scanContainer == null) return;
+        scanContainer.removeAllViews();
+        if (scanFound.isEmpty()) {
+            TextView none = text(scanActive
+                    ? "正在扫描受支持的耳机…（请让耳机开盖、离开手机一定距离）"
+                    : "没有扫描到未配对的受支持耳机；开盖再试，或先在系统蓝牙里配对", 12, SUB, false);
+            none.setLineSpacing(0, 1.25f);
+            none.setPadding(0, dp(4), 0, dp(8));
+            scanContainer.addView(none);
+            return;
+        }
+        for (BluetoothDevice d : scanFound) {
+            scanContainer.addView(scanDeviceButton(d));
+        }
+    }
+
+    private TextView scanDeviceButton(BluetoothDevice device) {
+        String name = nameOf(device);
+        String suffix = device.getAddress();
+        if (suffix.length() > 5) suffix = suffix.substring(suffix.length() - 5);
+        TextView view = action(name + "  ·  " + suffix + "  配对并添加 ›", false, v -> pairAndAdd(device));
+        view.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
+        view.setTextSize(13);
+        view.setTextColor(INK);
+        view.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.setMargins(0, dp(4), 0, 0);
+        view.setLayoutParams(lp);
+        return view;
+    }
+
+    /** 扫描到的未配对设备：先发起系统配对，配对完成自动添加并连接 */
+    private void pairAndAdd(BluetoothDevice device) {
+        if (device == null) return;
+        try {
+            pendingPair = device.getAddress();
+            log("发起配对：" + nameOf(device));
+            boolean started = device.createBond();
+            ui.post(() -> connectionHintView.setText(started
+                    ? "正在配对 " + nameOf(device) + "…"
+                    : "配对未受理，请到系统蓝牙里手动配对这台耳机"));
+        } catch (Throwable t) {
+            showError(t);
+        }
+    }
+
+    /** 配对结果广播：配对好且是用户点过的设备，自动添加并连接 */
+    private void watchBondState() {
+        if (bondReceiver != null) return;
+        try {
+            bondReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    try {
+                        BluetoothDevice d;
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+                        } else {
+                            d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                        }
+                        if (d == null || d.getAddress() == null) return;
+                        int state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
+                        if (state == BluetoothDevice.BOND_BONDED
+                                && pendingPair != null && pendingPair.equalsIgnoreCase(d.getAddress())) {
+                            pendingPair = null;
+                            log("配对完成：" + nameOf(d) + "，自动添加并连接");
+                            ui.post(() -> {
+                                refreshBondedIfShown();
+                                addAndConnect(d);
+                            });
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+            registerReceiver(bondReceiver, new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED));
+        } catch (Throwable t) {
+            log("配对广播监听失败：" + t.getClass().getSimpleName());
         }
     }
 
@@ -704,7 +1011,12 @@ public class MainActivity extends Activity {
         if (logCardView != null) logCardView.setVisibility(debugUnlocked ? View.VISIBLE : View.GONE);
         syncBackButton();
         if (infoFw != null) infoFw.setText(fwVersion.isEmpty() ? "未读取" : fwVersion);
-        if (logView != null) logView.setText(logBuf.toString());
+        if (logView != null) {
+            // 进设置页时把后台记下的开盖弹窗诊断抄进日志，方便当场看卡在哪一步
+            String lidTrace = LidDebug.drain(this);
+            if (!lidTrace.isEmpty()) logBuf.append("开盖弹窗记录：\n").append(lidTrace.trim()).append('\n');
+            logView.setText(logBuf.toString());
+        }
         if (rootScroll != null) rootScroll.post(() -> rootScroll.scrollTo(0, 0));
     }
 
@@ -816,10 +1128,12 @@ public class MainActivity extends Activity {
     /** 只保留真正可控制的机型，避免误选其它品牌耳机后“连上却无面板” */
     private void toggleDevicePanel() {
         if (devicePanel.getVisibility() == View.VISIBLE) {
+            stopDiscoveryScan();
             devicePanel.setVisibility(View.GONE);
         } else {
             listBonded();
             devicePanel.setVisibility(View.VISIBLE);
+            startDiscoveryScan();
         }
     }
 
@@ -828,23 +1142,17 @@ public class MainActivity extends Activity {
         bondedContainer.removeAllViews();
         try {
             List<BluetoothDevice> devices = new ArrayList<>();
-            List<BluetoothDevice> others = new ArrayList<>();
             for (BluetoothDevice d : adapter.getBondedDevices()) {
-                (isControllable(d) ? devices : others).add(d);
+                if (isControllable(d)) devices.add(d);
             }
             TextView tip = text(devices.isEmpty()
-                    ? "没有检测到支持的型号（StarJoy Ultra / Cambrian）\n请先在系统蓝牙里配对好再回来"
-                    : "支持的设备（点一下即添加并连接）", 12, SUB, false);
+                    ? "还没有已配对的受支持设备\n开盖扫描上方列表，或在系统蓝牙里配对后回来"
+                    : "受支持的已配对设备（点一下即添加并连接）", 12, SUB, false);
             tip.setLineSpacing(0, 1.25f);
             tip.setPadding(0, dp(4), 0, dp(8));
             bondedContainer.addView(tip);
+            // 不符合型号的已配对设备不再出现在这里，无法添加
             for (BluetoothDevice d : devices) bondedContainer.addView(deviceButton(d, false));
-            if (!others.isEmpty()) {
-                TextView more = text("其他已配对设备（点一下尝试连接验证，改了名的同型号也能加）", 11, SUB, false);
-                more.setPadding(0, dp(14), 0, dp(2));
-                bondedContainer.addView(more);
-                for (BluetoothDevice d : others) bondedContainer.addView(deviceButton(d, true));
-            }
         } catch (Throwable t) {
             showError(t);
         }
@@ -894,12 +1202,14 @@ public class MainActivity extends Activity {
     /** 添加设备：先连上验指纹（FE 控制服务），验过才写进已保存列表 */
     private void addAndConnect(BluetoothDevice device) {
         if (device == null) return;
-        if (!isControllable(device)) {
-            log("尝试验证：" + nameOf(device) + "（名字里没有型号指纹，连接后按 FE 服务判定）");
-        }
         if (device.getBondState() != BluetoothDevice.BOND_BONDED) {
-            log("这台设备还没配对，请先到系统蓝牙里配对，回来就能添加");
-            ui.post(() -> connectionHintView.setText("先在系统蓝牙里配对好这台设备，回来即可添加"));
+            log("这台还没配对，发起系统配对：" + nameOf(device));
+            pairAndAdd(device);
+            return;
+        }
+        if (!isControllable(device)) {
+            log("拒收：" + nameOf(device) + "（名字里没有型号指纹，也没有验证记录）");
+            ui.post(() -> connectionHintView.setText("这台不是受支持的型号，无法添加"));
             return;
         }
         beginConnect(device);
@@ -1260,7 +1570,10 @@ public class MainActivity extends Activity {
             return;
         }
         target = device;
+        // StarJoy 是基准机型：每次连接都按当前设备名完整重判两个机型标志，
+        // 不残留上一台的判定（否则先连陶瓷/寒武纪再连 StarJoy，音效和档位会串）
         overEar = isOverEar(nameOf(device));
+        ceramics = isCeramics(nameOf(device));
         applyGestureDefaults();
         autoMode = false;
         sppOnly = false;
@@ -1269,6 +1582,9 @@ public class MainActivity extends Activity {
         userDisconnect = false;
         seqCounter = 1;
         selectedMode = 0;
+        batteryReported = false;
+        lidPopupShown = false;
+        lastDockedBoth = true;
         framesReceived = 0;
         notifyRetryCount = 0;
         notifyChar = null;
@@ -1341,6 +1657,7 @@ public class MainActivity extends Activity {
         probeGen++;
         linkWatching = false;
         ui.removeCallbacks(linkWatch);
+        ui.removeCallbacks(connectWatch);
         gotConnected = false;
         ready = false;
         closeSpp();
@@ -1395,14 +1712,26 @@ public class MainActivity extends Activity {
     }
 
     private void discoverServices(BluetoothGatt current) {
-        if (current != gatt || discoveryRequested) return;
+        if (current != gatt || discoveryRequested || ready) return;
         discoveryRequested = true;
         try {
-            if (!current.discoverServices()) discoveryRequested = false;
+            if (!current.discoverServices()) {
+                discoveryRequested = false;
+                retryDiscover(current);
+            }
         } catch (Throwable t) {
             discoveryRequested = false;
             log("服务发现失败：" + t.getMessage());
+            retryDiscover(current);
         }
+    }
+
+    /** 服务发现没发出去（或系统回了失败）时补几次，别让界面一直停在“连接中” */
+    private void retryDiscover(BluetoothGatt current) {
+        if (current != gatt || ready) return;
+        if (discoverAttempts >= 4) return;
+        discoverAttempts++;
+        ui.postDelayed(() -> discoverServices(current), 500);
     }
 
     private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
@@ -1414,14 +1743,22 @@ public class MainActivity extends Activity {
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 gotConnected = true;
+                discoverAttempts = 0;
                 log("BLE 已连接，读取控制服务");
                 ui.post(() -> {
-                    homeScreen.setVisibility(View.GONE);
+                    // 不再只藏主页（那样会露出一片空白），直接进控制页看“连接中”
+                    if (homeScreen != null && homeScreen.getVisibility() == View.VISIBLE
+                            || controlsCard != null && controlsCard.getVisibility() == View.VISIBLE
+                            || controlsCard == null) {
+                        showControls();
+                    }
                     statusView.setText("连接中");
                     statusView.setTextColor(PRIMARY);
                 });
                 try { g.requestMtu(247); } catch (Throwable ignored) { }
                 ui.postDelayed(() -> discoverServices(g), 120);
+                ui.removeCallbacks(connectWatch);
+                ui.postDelayed(connectWatch, 18000);
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 log("连接已断开，status=" + status);
                 if (status == 133) refreshCache(g);
@@ -1436,10 +1773,14 @@ public class MainActivity extends Activity {
 
         @Override
         public void onServicesDiscovered(BluetoothGatt g, int status) {
-            if (g != gatt || status != BluetoothGatt.GATT_SUCCESS) {
+            if (g != gatt) return;
+            if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("服务发现失败，status=" + status);
+                discoveryRequested = false;
+                retryDiscover(g);
                 return;
             }
+            discoverAttempts = 0;
             BluetoothGattService service = g.getService(SERVICE_CTRL);
             if (service == null) {
                 BluetoothDevice only = g.getDevice();
@@ -1479,7 +1820,10 @@ public class MainActivity extends Activity {
             writeChar = service.getCharacteristic(CHAR_WRITE);
             notifyChar = service.getCharacteristic(CHAR_NOTIFY);
             if (writeChar == null || notifyChar == null) {
-                log("控制特征不完整，无法启用");
+                log("控制特征不完整，改走 SPP 直连");
+                sppOnly = true;
+                final BluetoothDevice onlyDev = g.getDevice();
+                if (onlyDev != null) ui.post(() -> connectSpp(onlyDev));
                 return;
             }
             BluetoothDevice connected = g.getDevice();
@@ -1653,6 +1997,7 @@ public class MainActivity extends Activity {
         if (ready || target == null || !sppConnected) return;
         ready = true;
         connectTries = 0;
+        ui.removeCallbacks(connectWatch);
         log("SPP 通道就绪，控制与状态查询全部走 SPP");
         showControls();
         statusView.setText("已连接");
@@ -1724,6 +2069,7 @@ public class MainActivity extends Activity {
         }
         ready = true;
         sppOnly = false;
+        ui.removeCallbacks(connectWatch);
         if (target != null) {
             prefs.edit().putString(KEY_LAST_DEVICE, target.getAddress()).apply();
             selectedMode = prefs.getInt(KEY_ANC_PREFIX + target.getAddress(), 0);
@@ -1825,6 +2171,58 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** App 进程活着时动态监听 A2DP 连接，给静态 receiver 兜底，降低"开盖偶尔不弹" */
+    private void watchLidLive() {
+        if (lidLiveReceiver != null) return;
+        try {
+            lidLiveReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    handleLidLiveBroadcast(intent);
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED");
+            registerReceiver(lidLiveReceiver, filter);
+        } catch (Throwable t) {
+            log("动态监听蓝牙连接失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    private void handleLidLiveBroadcast(Intent intent) {
+        try {
+            if (intent == null) return;
+            if (foreground) return; // App 在前台不弹，用户正看着界面里的电量
+            if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) != BluetoothProfile.STATE_CONNECTED) return;
+            if (!lidPopupOn || !LidPopupOverlay.canShow(this)) return;
+            BluetoothDevice device;
+            if (Build.VERSION.SDK_INT >= 33) {
+                device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+            } else {
+                device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            }
+            if (device == null) return;
+            String address = device.getAddress();
+            if (address == null) return;
+            boolean saved = false;
+            for (String s : savedAddrs) {
+                if (s != null && s.equalsIgnoreCase(address)) {
+                    saved = true;
+                    break;
+                }
+            }
+            if (!saved) return;
+            if (lidMode == 0) {
+                String name = nameOf(device);
+                int b = caseCache > 0 ? caseCache : 0;
+                LidPopupOverlay.show(this, name, lastRealL, lastRealR, b);
+            } else {
+                startTakeOutWatch(address);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void readPhoneCodec() {
         if (adapter == null || target == null) return;
         try {
@@ -1836,7 +2234,7 @@ public class MainActivity extends Activity {
                     public void onServiceConnected(int profile, BluetoothProfile proxy) {
                         if (profile == BluetoothProfile.A2DP && proxy instanceof android.bluetooth.BluetoothA2dp) {
                             a2dp = (android.bluetooth.BluetoothA2dp) proxy;
-                            applyPhoneCodec();
+                            applyPhoneCodecAsync();
                         }
                     }
 
@@ -1848,10 +2246,15 @@ public class MainActivity extends Activity {
                 }, BluetoothProfile.A2DP);
                 return;
             }
-            applyPhoneCodec();
+            applyPhoneCodecAsync();
         } catch (Throwable t) {
             log("读取手机侧编码失败：" + t.getMessage());
         }
+    }
+
+    /** 反射读 A2DP 编码在切协议时可能阻塞，放后台线程，避免卡住界面 */
+    private void applyPhoneCodecAsync() {
+        new Thread(this::applyPhoneCodec, "codec-read").start();
     }
 
     private void applyPhoneCodec() {
@@ -1910,7 +2313,7 @@ public class MainActivity extends Activity {
 
     /**
      * 统一处理一个状态块（data[0]=命令字，其后为参数），BLE 与 SPP 共用。
-     * 与 ZirconPods readings() 一一对应：09=降噪 / 2A=音效 / 2B=编码 / 0C=电量 / 0D=固件 等。
+     * 状态码对应关系：09=降噪 / 2A=音效 / 2B=编码 / 0C=电量 / 0D=固件 等。
      */
     private void applyStateFrame(byte[] data, boolean fromSpp) {
         if (data == null || data.length < 1) return;
@@ -1943,18 +2346,25 @@ public class MainActivity extends Activity {
             int left;
             int right;
             int box;
+            boolean lDocked = false;
+            boolean rDocked = false;
             if (overEar) {
                 // 头戴只有一个电量，固件把它放在最后一格（实测 0C 00 00 4D = 77%）
                 left = batteryLevel(data[data.length - 1]);
                 right = left;
                 box = 0;
             } else {
-                // TWS 回 左/右/仓 三个值，也可能只回两个或一个
-                left = batteryLevel(data[1]);
-                right = data.length > 2 ? batteryLevel(data[2]) : left;
+                // TWS 回 左/右/仓 三个值，也可能只回两个或一个；
+                // 电量字节最高位是在仓标志：入仓那只耳机显示横线（未连接）
+                byte lRaw = data[1];
+                byte rRaw = data.length > 2 ? data[2] : data[1];
+                lDocked = (lRaw & 0x80) != 0;
+                rDocked = (rRaw & 0x80) != 0;
+                left = lDocked ? -1 : batteryLevel(lRaw);
+                right = rDocked ? -1 : batteryLevel(rRaw);
                 box = data.length > 3 ? batteryLevel(data[3]) : 0;
             }
-            if (left < 0 || right < 0 || box < 0) {
+            if (box < 0 || (!lDocked && left < 0) || (!rDocked && right < 0)) {
                 StringBuilder raw = new StringBuilder();
                 for (int i = 1; i < data.length && i < 4; i++) raw.append(data[i] & 0xFF).append('/');
                 log("电量回包超出范围（" + raw + "），本帧丢弃");
@@ -1964,15 +2374,54 @@ public class MainActivity extends Activity {
                 prefs.edit().putString(KEY_BATT_PREFIX + target.getAddress(),
                         left + "," + right + "," + box + "," + System.currentTimeMillis()).apply();
             }
+            // 弹窗要的是"能看见的数"：入仓标志只影响控制页横线，这里仍取字节里的真实电量；
+            // 固件在仓且充电时可能报 0，那就退回上一次读到的值
+            int popL = left;
+            int popR = right;
+            if (lDocked || rDocked) {
+                int rawL = batteryLevel(data[1]);
+                int rawR = batteryLevel(data.length > 2 ? data[2] : data[1]);
+                popL = rawL > 0 ? rawL : lastRealL;
+                popR = rawR > 0 ? rawR : lastRealR;
+            }
+            if (popL > 0) lastRealL = popL;
+            if (popR > 0) lastRealR = popR;
+            if (popL > 0 || popR > 0) {
+                prefs.edit().putString("batt_real", lastRealL + "," + lastRealR).apply();
+            }
             String key = left + "/" + right + "/" + box;
+            boolean firstFrame = !batteryReported;
+            if (!batteryReported) {
+                batteryReported = true;
+                log("收到本轮首包电量 L=" + left + " R=" + right + " 仓=" + box
+                        + "（弹窗开关 " + (lidPopupOn ? "开" : "关") + "）");
+            }
+            // 无条件跟踪"刚取出"瞬间（不依赖弹窗开关/前台，避免前台取出后切后台又补弹）
+            boolean dockedNow = lDocked && rDocked;
+            boolean justOut = !dockedNow && lastDockedBoth;
+            lastDockedBoth = dockedNow;
+            if (dockedNow) lidPopupShown = false;
+            // 弹窗逻辑：App 在前台不弹（用户正看着界面里的电量，桌面卡就是"点开 App 弹一次"的 bug）；
+            // 开盖就弹 = 只在首包判断；取出再弹 = 只在"刚取出"那一瞬间判断
+            if (lidPopupOn && !foreground && LidPopupOverlay.canShow(this)) {
+                String popName = target == null ? "" : nameOf(target);
+                boolean wantPop = lidMode == 0 ? firstFrame : justOut;
+                if (wantPop && !lidPopupShown) {
+                    lidPopupShown = true;
+                    log(lidMode == 0 ? "开盖拿到电量，弹出电量卡" : "检测到耳机取出，弹出电量卡");
+                    // 广播可能已经秒弹了，这里用 updateOrShow：卡片在屏就只填真实值，
+                    // 不再重播动画，避免和广播那条撞出"弹两次"
+                    LidPopupOverlay.updateOrShow(this, popName, popL, popR, box);
+                }
+            }
             if (!key.equals(lastBattery)) {
                 lastBattery = key;
                 long now = SystemClock.elapsedRealtime();
                 boolean leftCharging = trackCharging(0, left, now);
                 boolean rightCharging = trackCharging(1, right, now);
-                // 仓电量只有在耳机确实在仓里（充电中，或两耳都是满电）时才可信；
+                // 仓电量只有在耳机确实在仓里（在仓标志置位 / 充电推断 / 两耳满电）时才可信；
                 // 耳机取出后固件仍会沿用上一帧的仓电量，这里必须丢掉，否则一直显示上次读数
-                boolean docked = leftCharging || rightCharging || (left >= 100 && right >= 100);
+                boolean docked = lDocked || rDocked || leftCharging || rightCharging || (left >= 100 && right >= 100);
                 int caseShown = (docked && box > 0) ? box : 0;
                 if (caseShown > 0) {
                     caseCache = caseShown;
@@ -1982,12 +2431,15 @@ public class MainActivity extends Activity {
                             .putLong(KEY_CASE_AT_PREFIX + target.getAddress(), caseCacheAt).apply();
                 }
                 log("电量上报 L=" + left + " R=" + right + " 仓=" + box
+                        + (lDocked ? "（左耳在仓）" : "")
+                        + (rDocked ? "（右耳在仓）" : "")
                         + (leftCharging || rightCharging ? "（推断在仓充电）" : "")
                         + (caseShown == 0 && box > 0 ? "（耳机不在仓，仓电量已忽略）" : ""));
+                final int fLeft = left, fRight = right, fCase = caseShown > 0 ? caseShown : caseCache;
                 ui.post(() -> {
-                    updateBattery(0, left, false);
-                    updateBattery(1, right, false);
-                    updateBattery(2, caseShown > 0 ? caseShown : caseCache, true);
+                    updateBattery(0, fLeft, false);
+                    updateBattery(1, fRight, false);
+                    updateBattery(2, fCase, true);
                 });
             }
         } else if (command == 0x2A && data.length >= 2) {
@@ -2090,6 +2542,12 @@ public class MainActivity extends Activity {
                 ancReported = true;
                 int idx = ancIndexOf(mode);
                 log("耳机确认当前模式：" + (idx >= 0 ? modeLabels()[idx] : ("wire " + mode)));
+                // 刚主动切过降噪，耳机切档过渡期会先回旧档；短暂忽略不同档回读，避免界面来回跳
+                final long since = SystemClock.elapsedRealtime() - ancSwitchAt;
+                if (since < 800 && mode != selectedMode) {
+                    log("过渡态回读（切档后 " + since + "ms），暂不覆盖界面");
+                    return;
+                }
                 ui.post(() -> {
                     selectedMode = mode;
                     if (target != null) prefs.edit().putInt(KEY_ANC_PREFIX + target.getAddress(), mode).apply();
@@ -2143,12 +2601,16 @@ public class MainActivity extends Activity {
         if (value >= 255 || value < 0) {
             batteryText[index].setText("—");
             batteryText[index].setTextColor(INK);
+            if (batteryBars[index] != null) batteryBars[index].setLevel(-1);
             return;
         }
         int safe = Math.max(0, Math.min(100, value));
         boolean charging = index <= 1 && batteryCharging[index];
         batteryText[index].setText(hideZero && safe == 0 ? "—" : safe + "%");
         batteryText[index].setTextColor(INK);
+        if (batteryBars[index] != null) {
+            batteryBars[index].setLevel(hideZero && safe == 0 ? -1 : safe);
+        }
         if (batteryNote != null) {
             boolean anyCharging = batteryCharging[0] || batteryCharging[1];
             batteryNote.setVisibility(anyCharging ? View.VISIBLE : View.GONE);
@@ -2185,6 +2647,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 3; i++) {
             batteryText[i].setText("—");
             batteryText[i].setTextColor(INK);
+            if (batteryBars[i] != null) batteryBars[i].setLevel(-1);
             batteryCharging[i] = false;
             batteryLastValue[i] = -1;
             batteryLastAt[i] = 0L;
@@ -2205,6 +2668,7 @@ public class MainActivity extends Activity {
             return;
         }
         selectedMode = mode;
+        ancSwitchAt = SystemClock.elapsedRealtime();
         if (target != null) prefs.edit().putInt(KEY_ANC_PREFIX + target.getAddress(), mode).apply();
         updateModeViews();
         int label = ancIndexOf(mode);
@@ -2715,20 +3179,24 @@ public class MainActivity extends Activity {
         return writeSpp(frame, desc);
     }
 
-    /** 真正往 SPP 通道写一帧，不再改动封装 */
+    /** 真正往 SPP 通道写一帧（后台串行执行，不阻塞点击线程），不再改动封装 */
     private boolean writeSpp(byte[] frame, String desc) {
-        if (sppOut == null) return false;
-        try {
+        final java.io.OutputStream out = sppOut;
+        if (out == null) return false;
+        sppWriter.execute(() -> {
             synchronized (sppWriteLock) {
-                sppOut.write(frame);
-                sppOut.flush();
+                try {
+                    java.io.OutputStream current = sppOut;
+                    if (current == null) return;
+                    current.write(frame);
+                    current.flush();
+                    log(desc + "  " + hex(frame));
+                } catch (Throwable t) {
+                    log("SPP 发送失败：" + t.getClass().getSimpleName());
+                }
             }
-            log(desc + "  " + hex(frame));
-            return true;
-        } catch (Throwable t) {
-            log("SPP 发送失败，改走 BLE：" + t.getClass().getSimpleName());
-            return false;
-        }
+        });
+        return true;
     }
 
     /**
@@ -2932,8 +3400,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < modeViews.length; i++) {
             boolean active = i < 4 && selectedMode == ancWireOf(i);
             modeViews[i].setTextColor(active ? INK : 0xFF5A5F67);
-            modeViews[i].setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL),
-                    active ? Typeface.BOLD : Typeface.NORMAL);
+            modeViews[i].setTypeface(mediumTypeface, active ? Typeface.BOLD : Typeface.NORMAL);
             modeViews[i].setBackground(active ? frostChip() : null);
             modeViews[i].setElevation(0);
         }
@@ -3095,7 +3562,7 @@ public class MainActivity extends Activity {
         LinearLayout nameRow = new LinearLayout(this);
         nameRow.setOrientation(LinearLayout.HORIZONTAL);
         nameRow.setGravity(Gravity.CENTER_VERTICAL);
-        ctrlDeviceName = text("StarJoy Ultra", 19, INK, "sans-serif-medium");
+        ctrlDeviceName = text("StarJoy Ultra", 16, INK, "sans-serif-medium");
         nameRow.addView(ctrlDeviceName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         ctrlStatus = text("未连接", 11, SUB, false);
         ctrlStatus.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -3136,10 +3603,17 @@ public class MainActivity extends Activity {
                 batteryLabels[i] = text(names[i], 11, 0xFF8B9099, false);
                 item.addView(batteryLabels[i]);
             }
-            batteryText[i] = text("—", 24f, INK, "sans-serif-light");
+            batteryText[i] = text("—", 22f, INK, "sans-serif-light");
             batteryText[i].setIncludeFontPadding(false);
             batteryText[i].setPadding(0, dp(1), 0, dp(2));
             item.addView(batteryText[i]);
+            // 数字下面一条极细圆角电量条，和弹窗卡片同款，让电量"有形状可看"
+            BatteryBar bar = new BatteryBar(this);
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+            barLp.topMargin = dp(4);
+            item.addView(bar, barLp);
+            batteryBars[i] = bar;
             batteryItems[i] = item;
             batteryRow.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         }
@@ -3288,7 +3762,14 @@ public class MainActivity extends Activity {
 
         devicePanel = card();
         devicePanel.setVisibility(View.GONE);
-        devicePanel.addView(sectionLabel("已配对设备"));
+        devicePanel.addView(sectionLabel("扫描发现"));
+        scanContainer = new LinearLayout(this);
+        scanContainer.setOrientation(LinearLayout.VERTICAL);
+        devicePanel.addView(scanContainer);
+
+        LinearLayout.LayoutParams bondedLabelLp = matchWrap();
+        bondedLabelLp.setMargins(0, dp(14), 0, 0);
+        devicePanel.addView(sectionLabel("已配对设备"), bondedLabelLp);
         bondedContainer = new LinearLayout(this);
         bondedContainer.setOrientation(LinearLayout.VERTICAL);
         devicePanel.addView(bondedContainer);
@@ -3432,6 +3913,33 @@ public class MainActivity extends Activity {
         infoName = addInfoRow(personalizePanel, "耳机昵称", "—", false);
         personalizePanel.addView(hairLine(dp(4), dp(4)));
         infoMac = addInfoRow(personalizePanel, "MAC 地址", "—", true);
+        personalizePanel.addView(hairLine(dp(4), dp(4)));
+        LinearLayout lidRow = switchRow("开盖弹窗", v -> setLidPopup(!lidPopupOn));
+        lidPopupToggle = (ToggleView) lidRow.getChildAt(1);
+        lidPopupToggle.setChecked(lidPopupOn);
+        personalizePanel.addView(lidRow, matchWrap());
+        personalizePanel.addView(hairLine(dp(4), dp(4)));
+
+        lidModeViews = new TextView[LID_MODE_NAMES.length];
+        addTrack(personalizePanel, "弹出时机",
+                buildTrack(LID_MODE_NAMES, lidModeViews, lidMode, 13, this::setLidMode));
+        personalizePanel.addView(hairLine(dp(4), dp(8)));
+
+        LinearLayout bgRow = new LinearLayout(this);
+        bgRow.setOrientation(LinearLayout.HORIZONTAL);
+        bgRow.setGravity(Gravity.CENTER_VERTICAL);
+        bgRow.setPadding(0, dp(12), 0, dp(12));
+        bgRow.addView(text("弹窗背景图", 14, 0xFF14161A, false),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        lidBgValue = text("", 12, 0xFF8A9099, false);
+        bgRow.addView(lidBgValue);
+        refreshLidBgLabel();
+        bgRow.setOnClickListener(v -> editLidBg());
+        bgRow.setOnLongClickListener(v -> {
+            clearLidBg();
+            return true;
+        });
+        personalizePanel.addView(bgRow, matchWrap());
         root.addView(personalizePanel, cardLp());
 
         lookCard = card();
@@ -3459,6 +3967,311 @@ public class MainActivity extends Activity {
     private void hidePersonalize() {
         if (personalizePanel != null) personalizePanel.setVisibility(View.GONE);
         if (lookCard != null) lookCard.setVisibility(View.GONE);
+    }
+
+    private void setLidMode(int mode) {
+        lidMode = mode;
+        prefs.edit().putInt(KEY_LID_MODE, mode).apply();
+        if (lidModeViews != null) paintTrack(lidModeViews, mode);
+        String desc = mode == 0 ? "耳机开盖回连时弹" : "把耳机从仓里拿出来时弹";
+        log("弹窗时机改成：" + desc);
+        Toast.makeText(this, desc, Toast.LENGTH_SHORT).show();
+    }
+
+    private void setLidPopup(boolean on) {
+        lidPopupOn = on;
+        prefs.edit().putBoolean(KEY_LID_POPUP, on).apply();
+        if (lidPopupToggle != null) lidPopupToggle.setChecked(on);
+        if (on) {
+            if (!LidPopupOverlay.canShow(this)) {
+                log("开盖弹窗需要悬浮窗权限，正在跳转授权");
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Throwable t) {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (Throwable t2) {
+                        showError(t2);
+                    }
+                }
+            } else {
+                log("开盖弹窗已开启：耳机开盖回连时在桌面弹电量卡片");
+                // 当场试弹一次：能看见卡片说明悬浮窗权限和渲染都没问题，
+                // 看不见就是权限/系统拦截，不用等开盖再猜
+                String testName = target != null ? nameOf(target) : "";
+                int tl = lastRealL, tr = lastRealR, tb = 0;
+                if (target != null) {
+                    String cached = prefs.getString(KEY_BATT_PREFIX + target.getAddress(), "");
+                    String[] p = cached.split(",");
+                    if (p.length >= 3) {
+                        try {
+                            tb = Integer.parseInt(p[2]);
+                            if (tl <= 0) tl = Integer.parseInt(p[0]);
+                            if (tr <= 0) tr = Integer.parseInt(p[1]);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                LidPopupOverlay.showTest(this, testName, tl, tr, tb);
+            }
+        } else {
+            stopService(new Intent(this, LidPopupService.class));
+            LidPopupOverlay.dismiss();
+            log("开盖弹窗已关闭");
+        }
+    }
+
+    /** 弹窗背景图：选一张图铺在卡片里，选完压成 jpg 存到应用私有目录 */
+    private void pickLidBg() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("image/*");
+            startActivityForResult(i, REQ_LID_BG);
+        } catch (Throwable t) {
+            showError(t);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_LID_BG || resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) return;
+        saveLidBg(uri);
+    }
+
+    private void saveLidBg(Uri uri) {
+        new Thread(() -> {
+            try {
+                BitmapFactory.Options probe = new BitmapFactory.Options();
+                probe.inJustDecodeBounds = true;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    BitmapFactory.decodeStream(in, null, probe);
+                }
+                int sample = 1;
+                while (probe.outWidth / sample > 1440) sample *= 2;
+
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                Bitmap bmp;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    bmp = BitmapFactory.decodeStream(in, null, opts);
+                }
+                if (bmp == null) return;
+
+                File file = new File(getFilesDir(), "lid_bg.jpg");
+                try (FileOutputStream out = new FileOutputStream(file)) {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                }
+                bmp.recycle();
+                prefs.edit().putString(KEY_LID_BG, file.getAbsolutePath()).apply();
+                LidPopupOverlay.resetBackground();
+                ui.post(() -> {
+                    refreshLidBgLabel();
+                    log("弹窗背景图已更新");
+                    // 选完图直接进调整页，省得用户再回来点一次
+                    editLidBg();
+                });
+            } catch (Throwable t) {
+                ui.post(() -> showError(t));
+            }
+        }, "lid-bg").start();
+    }
+
+    private void clearLidBg() {
+        prefs.edit().remove(KEY_LID_BG).apply();
+        new File(getFilesDir(), "lid_bg.jpg").delete();
+        LidPopupOverlay.resetBackground();
+        refreshLidBgLabel();
+        log("弹窗背景图已清除");
+        Toast.makeText(this, "已清除弹窗背景图", Toast.LENGTH_SHORT).show();
+    }
+
+    private void refreshLidBgLabel() {
+        if (lidBgValue == null) return;
+        String path = prefs.getString(KEY_LID_BG, "");
+        lidBgValue.setText(path != null && !path.isEmpty() ? "已设置 · 可调整" : "选择");
+    }
+
+    /** 点背景图这一行：没图先去选图，有图直接进位置/缩放调整 */
+    private void editLidBg() {
+        String path = prefs.getString(KEY_LID_BG, "");
+        if (path == null || path.isEmpty()) {
+            pickLidBg();
+            return;
+        }
+        File file = new File(path);
+        if (!file.exists()) {
+            pickLidBg();
+            return;
+        }
+        Bitmap bmp = null;
+        try {
+            bmp = BitmapFactory.decodeFile(path);
+        } catch (Throwable ignored) {
+        }
+        if (bmp == null) {
+            pickLidBg();
+            return;
+        }
+        showBgAdjust(bmp);
+    }
+
+    /**
+     * 背景图位置/缩放调整：预览框和桌面卡片同宽同高，拖动移动、双指缩放、右下角实时对照。
+     * 位置和缩放按比例存，换机型/分辨率也不会跑偏。
+     */
+    private void showBgAdjust(final Bitmap src) {
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(16), dp(16), dp(14));
+        applyCardStyle(panel);
+
+        panel.addView(text("调整弹窗背景", 16, INK, true));
+        TextView hint = text("单指拖动移动，双指缩放；卡片里的白纱会一并叠上，所见即所得", 12, 0xFF8A9099, false);
+        LinearLayout.LayoutParams hintLp = matchWrap();
+        hintLp.setMargins(0, dp(6), 0, dp(12));
+        panel.addView(hint, hintLp);
+
+        final FrameLayout preview = new FrameLayout(this);
+        GradientDrawable frameBg = new GradientDrawable();
+        frameBg.setColor(0xFFEDEFF3);
+        frameBg.setCornerRadius(dp(34));
+        preview.setBackground(frameBg);
+        preview.setClipToOutline(true);
+
+        final ImageView bgView = new ImageView(this);
+        bgView.setScaleType(ImageView.ScaleType.MATRIX);
+        bgView.setImageBitmap(src);
+        preview.addView(bgView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        View veil = new View(this);
+        veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x9CFFFFFF, 0xA8FFFFFF, 0xB4FFFFFF}));
+        preview.addView(veil, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        panel.addView(preview, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(100)));
+
+        final float[] adj = LidPopupOverlay.bgAdjust(this);
+        final float[] st = {adj[0] < 1f ? 1f : adj[0], adj[1], adj[2]};
+
+        final Runnable apply = new Runnable() {
+            @Override
+            public void run() {
+                int w = preview.getWidth();
+                int h = preview.getHeight();
+                if (w <= 0 || h <= 0 || src.getWidth() <= 0 || src.getHeight() <= 0) return;
+                // 先把偏移夹到"图刚好盖住卡片"的范围里，拖到头就停住，不会粘手
+                float cover = Math.max((float) w / src.getWidth(), (float) h / src.getHeight()) * st[0];
+                float maxX = Math.max(0f, (src.getWidth() * cover - w) / 2f) / w;
+                float maxY = Math.max(0f, (src.getHeight() * cover - h) / 2f) / h;
+                st[1] = Math.max(-maxX, Math.min(maxX, st[1]));
+                st[2] = Math.max(-maxY, Math.min(maxY, st[2]));
+                bgView.setImageMatrix(LidPopupOverlay.bgMatrix(src, w, h, st[0], st[1], st[2]));
+            }
+        };
+        preview.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> apply.run());
+
+        final float[] last = new float[2];
+        final android.view.ScaleGestureDetector scaleDetector = new android.view.ScaleGestureDetector(this,
+                new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScale(android.view.ScaleGestureDetector detector) {
+                        st[0] = Math.max(1f, Math.min(3.5f, st[0] * detector.getScaleFactor()));
+                        apply.run();
+                        return true;
+                    }
+                });
+        preview.setOnTouchListener((v, e) -> {
+            scaleDetector.onTouchEvent(e);
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    last[0] = e.getX();
+                    last[1] = e.getY();
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (e.getPointerCount() == 1 && !scaleDetector.isInProgress()) {
+                        int w = Math.max(1, preview.getWidth());
+                        int h = Math.max(1, preview.getHeight());
+                        st[1] += (e.getX() - last[0]) / w;
+                        st[2] += (e.getY() - last[1]) / h;
+                        last[0] = e.getX();
+                        last[1] = e.getY();
+                        apply.run();
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return true;
+        });
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnsLp = matchWrap();
+        btnsLp.setMargins(0, dp(16), 0, 0);
+        TextView replace = action("换一张", false, v -> {
+            dialog.dismiss();
+            pickLidBg();
+        });
+        TextView reset = action("复位", false, v -> {
+            st[0] = 1f;
+            st[1] = 0f;
+            st[2] = 0f;
+            apply.run();
+        });
+        TextView remove = action("恢复默认", false, v -> {
+            dialog.dismiss();
+            clearLidBg();
+        });
+        TextView done = action("完成", true, v -> {
+            prefs.edit()
+                    .putFloat(LidPopupOverlay.KEY_BG_SCALE, st[0])
+                    .putFloat(LidPopupOverlay.KEY_BG_TX, st[1])
+                    .putFloat(LidPopupOverlay.KEY_BG_TY, st[2])
+                    .apply();
+            LidPopupOverlay.resetBackground();
+            refreshLidBgLabel();
+            log("弹窗背景图已调整：缩放 " + String.format("%.2f", st[0])
+                    + " 偏移 " + String.format("%.2f", st[1]) + "," + String.format("%.2f", st[2]));
+            dialog.dismiss();
+        });
+        LinearLayout.LayoutParams one = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        one.setMargins(dp(2), 0, dp(2), 0);
+        btns.addView(replace, one);
+        LinearLayout.LayoutParams two = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        two.setMargins(dp(2), 0, dp(2), 0);
+        btns.addView(reset, two);
+        LinearLayout.LayoutParams three = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        three.setMargins(dp(2), 0, dp(2), 0);
+        btns.addView(remove, three);
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        doneLp.setMargins(dp(2), 0, 0, 0);
+        btns.addView(done, doneLp);
+        panel.addView(btns, btnsLp);
+
+        dialog.setContentView(panel);
+        Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            win.setGravity(Gravity.CENTER);
+            win.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            win.setDimAmount(0.35f);
+        }
+        dialog.setOnDismissListener(d -> {
+            if (!src.isRecycled()) src.recycle();
+        });
+        dialog.show();
     }
 
     private void setCardMat(int index) {
