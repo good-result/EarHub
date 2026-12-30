@@ -105,7 +105,7 @@ public class MainActivity extends Activity {
     private static final String[] PROMPT_NAMES = {"关", "1", "2", "3", "4", "5"};
     private static final String[] FIND_NAMES = {"左耳", "右耳", "双耳", "停止"};
 
-    // 按协议记录与官方固件行为恢复的 getInfo 查询（连接后主动问设备全部状态）
+    // 基于 RoseLink 协议与 LEITEYRE 官方 App 逆向分析恢复的 getInfo 查询（连接后主动问设备全部状态）
     // 实机核对后的 wire 档位：正常/清爽=3、均衡自然=0、增强低频=1、澎湃低频=2
     private static final int[] EQ_WIRE = {3, 0, 1, 2};
     /** 寒武纪官方页顺序：降噪 / 风噪 / 普通 / 通透（TWS 是 降噪 / 正常 / 通透 / 风噪） */
@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
     /** 寒武纪音效预设只有三档，wire 与官方一致：HIFI=0 / POP=1 / ROCK=2 */
     private static final String[] EQ_OVER = {"POP", "HIFI", "ROCK"};
     private static final int[] EQ_WIRE_OVER = {1, 0, 2};
-    /** 触摸手势动作 0..8，顺序按 RoseLink setTouchKey 的协议记录 */
+    /** 触摸手势动作 0..8，顺序来自 RoseLink setTouchKey（LEITEYRE 官方 App 逆向分析） */
     private static final String[] ACTION_NAMES = {
             "无作用", "播放 / 暂停", "上一曲", "下一曲", "增大音量",
             "降低音量", "游戏模式", "语音助手", "切换降噪"};
